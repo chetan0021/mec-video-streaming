@@ -402,8 +402,8 @@ async function handleProxyMedia(req, res, subPath) {
         }
       });
 
-      // Cache segment if valid response and not manifest (.m4s, .mp4 chunks)
-      if (originResponse.statusCode === 200 && (subPath.endsWith('.m4s') || subPath.endsWith('.mp4'))) {
+      // Cache segment if valid response and not manifest (.m4s, .mp4, .m4v, .m4a, .ts chunks)
+      if (originResponse.statusCode === 200 && /\.(m4s|mp4|m4v|m4a|cmfv|cmfa|ts)$/i.test(subPath)) {
         if (segmentCache.size >= MAX_CACHE_SIZE) {
           const oldestKey = segmentCache.keys().next().value;
           segmentCache.delete(oldestKey);

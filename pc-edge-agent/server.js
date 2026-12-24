@@ -105,8 +105,9 @@ let cacheHits        = 0;
 let cacheMisses      = 0;
 
 // In-Memory Segment Cache (Max 150 items or ~100MB)
-const segmentCache   = new Map(); // key -> { buffer, headers, timestamp }
-const MAX_CACHE_SIZE = 150;
+const segmentCache     = new Map(); // key -> { buffer, headers, timestamp }
+const prefetchInFlight = new Set();
+const MAX_CACHE_SIZE   = 150;
 
 function getCacheHitRatio() {
   const total = cacheHits + cacheMisses;
@@ -396,14 +397,20 @@ function upsertBucket(ring, key, maxLen, record) {
     : null;
 
   if (!bucket) {
-    bucket = { key, requests: 0, hits: 0, misses: 0, totalMs: 0, bytes: 0, originMs: 0, latencies: [] };
+    bucket = { key, requests: 0, hits: 0, misses: 0, totalMs: 0, hitTotalMs: 0, missTotalMs: 0, bytes: 0, originMs: 0, latencies: [] };
     ring.push(bucket);
     if (ring.length > maxLen) ring.shift();
   }
 
   bucket.requests++;
-  if (record.cacheResult === 'HIT')  bucket.hits++;
-  if (record.cacheResult === 'MISS') bucket.misses++;
+  if (record.cacheResult === 'HIT') {
+    bucket.hits++;
+    bucket.hitTotalMs += record.totalMs;
+  }
+  if (record.cacheResult === 'MISS') {
+    bucket.misses++;
+    bucket.missTotalMs += record.totalMs;
+  }
   bucket.totalMs += record.totalMs;
   bucket.bytes   += record.bytes;
   if (record.originMs != null) bucket.originMs += record.originMs;
@@ -485,6 +492,69 @@ setInterval(() => {
 
 // ─── Media Proxy Handler ─────────────────────────────────────────────────────
 
+function resolveTargetUrl(subPath) {
+  if (AKAMAI_PROXY) {
+    if (subPath.startsWith('/envivio')) {
+      return `https://dash.akamaized.net/envivio/EnvivioDash3${subPath.replace(/^\/envivio/, '') || '/manifest.mpd'}`;
+    }
+    if (subPath.startsWith('/tos')) {
+      let p = subPath.replace(/^\/tos/, '') || '/tears-of-steel.ism/.mpd';
+      if (p === '/manifest.mpd') p = '/tears-of-steel.ism/.mpd';
+      return `https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel${p}`;
+    }
+    let p = subPath;
+    if (p.startsWith('/bbb/')) p = p.slice(4);
+    else if (p === '/bbb') p = '/bbb_30fps.mpd';
+    if (p === '/manifest.mpd') p = '/bbb_30fps.mpd';
+    return `https://dash.akamaized.net/akamai/bbb_30fps${p}`;
+  }
+  return `${ORIGIN_URL}/dash${subPath}`;
+}
+
+function storeInCache(cacheKey, buffer, headers) {
+  if (segmentCache.size >= MAX_CACHE_SIZE) {
+    const oldestKey = segmentCache.keys().next().value;
+    segmentCache.delete(oldestKey);
+  }
+  segmentCache.set(cacheKey, {
+    buffer,
+    headers,
+    timestamp: Date.now(),
+  });
+}
+
+// Proactive MEC lookahead prefetch: warm the next 2 segments in the background
+// so sequential single-viewer playback achieves real edge cache HITs.
+function prefetchNextSegments(subPath) {
+  const match = subPath.match(/^(.*[_-])(\d+)(\.(?:m4s|m4v|m4a|cmfv|cmfa|ts))$/i);
+  if (!match) return;
+  const [, prefix, numStr, ext] = match;
+  const num = parseInt(numStr, 10);
+  const padLen = numStr.length;
+
+  for (let offset = 1; offset <= 2; offset++) {
+    const nextNum = String(num + offset).padStart(padLen, '0');
+    const nextPath = `${prefix}${nextNum}${ext}`;
+    if (segmentCache.has(nextPath) || prefetchInFlight.has(nextPath)) continue;
+
+    prefetchInFlight.add(nextPath);
+    const targetUrl = resolveTargetUrl(nextPath);
+    makeRequest(targetUrl, { method: 'GET', timeout: 8000 })
+      .then((originResponse) => {
+        if (originResponse.statusCode === 200 && originResponse.buffer?.length > 0) {
+          const passHeaders = ['content-type', 'content-length', 'cache-control', 'accept-ranges'];
+          const headersToSave = {};
+          passHeaders.forEach(h => {
+            if (originResponse.headers[h]) headersToSave[h] = originResponse.headers[h];
+          });
+          storeInCache(nextPath, originResponse.buffer, headersToSave);
+        }
+      })
+      .catch(() => {})
+      .finally(() => prefetchInFlight.delete(nextPath));
+  }
+}
+
 async function handleProxyMedia(req, res, subPath) {
   requestsServed++;
   const cacheKey  = subPath;
@@ -533,30 +603,14 @@ async function handleProxyMedia(req, res, subPath) {
       });
 
       res.status(200).send(cached.buffer);
+      prefetchNextSegments(subPath);
     }, currentDelayMs);
     return;
   }
 
   cacheMisses++;
 
-  let targetUrl;
-  if (AKAMAI_PROXY) {
-    if (subPath.startsWith('/envivio')) {
-      targetUrl = `https://dash.akamaized.net/envivio/EnvivioDash3${subPath.replace(/^\/envivio/, '') || '/manifest.mpd'}`;
-    } else if (subPath.startsWith('/tos')) {
-      let p = subPath.replace(/^\/tos/, '') || '/tears-of-steel.ism/.mpd';
-      if (p === '/manifest.mpd') p = '/tears-of-steel.ism/.mpd';
-      targetUrl = `https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel${p}`;
-    } else {
-      let p = subPath;
-      if (p.startsWith('/bbb/')) p = p.slice(4);
-      else if (p === '/bbb') p = '/bbb_30fps.mpd';
-      if (p === '/manifest.mpd') p = '/bbb_30fps.mpd';
-      targetUrl = `https://dash.akamaized.net/akamai/bbb_30fps${p}`;
-    }
-  } else {
-    targetUrl = `${ORIGIN_URL}/dash${subPath}`;
-  }
+  const targetUrl = resolveTargetUrl(subPath);
 
   const delay = currentDelayMs;
 
@@ -582,16 +636,10 @@ async function handleProxyMedia(req, res, subPath) {
         }
       });
 
-      if (originResponse.statusCode === 200 && (subPath.endsWith('.m4s') || subPath.endsWith('.mp4'))) {
-        if (segmentCache.size >= MAX_CACHE_SIZE) {
-          const oldestKey = segmentCache.keys().next().value;
-          segmentCache.delete(oldestKey);
-        }
-        segmentCache.set(cacheKey, {
-          buffer:    originResponse.buffer,
-          headers:   headersToSave,
-          timestamp: Date.now(),
-        });
+      const isCacheableSegment = /\.(m4s|mp4|m4v|m4a|cmfv|cmfa|ts)$/i.test(subPath);
+      if (originResponse.statusCode === 200 && isCacheableSegment) {
+        storeInCache(cacheKey, originResponse.buffer, headersToSave);
+        prefetchNextSegments(subPath);
       }
 
       res.send(originResponse.buffer);
@@ -720,6 +768,8 @@ if (DASHBOARD_ENABLED) {
         hitRatio,
         totalMs:        b.totalMs,
         avgMs:          b.requests > 0 ? Math.round(b.totalMs / b.requests) : 0,
+        hitMs:          b.hits > 0 ? Math.round(b.hitTotalMs / b.hits) : null,
+        missMs:         b.misses > 0 ? Math.round(b.missTotalMs / b.misses) : null,
         p50:            p.p50,
         p95:            p.p95,
         bytes:          b.bytes,

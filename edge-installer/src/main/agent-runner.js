@@ -90,10 +90,11 @@ function ensureAgentDeps(agentDir) {
 
 function buildEnv(cfg, publicUrl) {
   // Generate a stable edgeId from the node label and persist it.
-  if (!cfg.edgeId) {
-    const label = (cfg.nodeLabel || 'EdgeNest').toLowerCase().replace(/[^a-z0-9]/g, '-');
+  // If the user renamed nodeLabel in Setup, regenerate edgeId so it matches.
+  const labelSlug = (cfg.nodeLabel || 'EdgeNest').toLowerCase().replace(/[^a-z0-9]/g, '-');
+  if (!cfg.edgeId || !cfg.edgeId.startsWith(`${labelSlug}-`)) {
     const suffix = Math.random().toString(36).substring(2, 6);
-    cfg.edgeId = `${label}-${suffix}`;
+    cfg.edgeId = `${labelSlug}-${suffix}`;
     configStore.save({ edgeId: cfg.edgeId });
     log.info('[agent-runner] Generated stable edgeId:', cfg.edgeId);
   }

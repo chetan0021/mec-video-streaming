@@ -23,9 +23,28 @@ let _statsRefreshTimer = null;
 
 // ── Initialise ────────────────────────────────────────────────────────────────
 (async () => {
+  console.log('[dashboard] Initializing...');
+  
+  // Wait for Chart.js library with longer timeout (3 seconds)
+  let retries = 30;  // 30 x 100ms = 3 seconds
+  while (typeof Chart === 'undefined' && retries > 0) {
+    console.log('[dashboard] Waiting for Chart.js... (' + (30 - retries) * 100 + 'ms)');
+    await new Promise(r => setTimeout(r, 100));
+    retries--;
+  }
+  
+  if (typeof Chart === 'undefined') {
+    console.error('[dashboard] FATAL: Chart.js not available after 3 seconds');
+    alert('Error: Chart.js library failed to load.\n\nPlease refresh the page or restart EdgeNest.');
+    throw new Error('Chart.js not available');
+  }
+  
+  console.log('[dashboard] Chart.js is ready');
+  
   const { config } = await api.loadConfig();
   _cfg = config;
   _dashUrl = `http://127.0.0.1:${config.dashboardPort || 5002}`;
+  console.log('[dashboard] Dashboard URL:', _dashUrl);
 
   document.getElementById('nodeNameDisplay').textContent = config.nodeLabel || '—';
 
@@ -34,10 +53,14 @@ let _statsRefreshTimer = null;
   if (stateRes.ok) applyState(stateRes.state, stateRes.detail);
 
   // Charts
+  console.log('[dashboard] Initializing charts...');
   initCharts();
+  console.log('[dashboard] Charts created:', Object.keys(charts).length);
 
   // Initial data fetch
+  console.log('[dashboard] Fetching stats...');
   await refreshStats();
+  console.log('[dashboard] Fetching series...');
   await refreshSeries();
 
   // SSE for live updates
@@ -174,6 +197,7 @@ async function refreshSeries() {
     const res  = await fetch(`${_dashUrl}/api/series?window=${_currentWindow}`);
     if (!res.ok) { console.warn('[dashboard] /api/series returned', res.status); return; }
     const { series } = await res.json();
+    console.log('[dashboard] Series data received, count:', series ? series.length : 0);
     updateCharts(series);
     refreshRequestTable();
   } catch (err) {
@@ -183,16 +207,24 @@ async function refreshSeries() {
 
 // ── Orchestrator RTT history ──────────────────────────────────────────────────
 async function refreshOrchRtt() {
-  // We ask main process for state (which includes measuredLatencyMs from last poll)
-  const stateRes = await api.getState();
-  // The state detail contains the RTT — parse it as a best-effort approach
-  const match = (stateRes.detail || '').match(/RTT (\d+) ms/);
-  if (match) {
-    _orchRttHistory.push({ ts: new Date().toISOString(), rttMs: parseInt(match[1], 10) });
-    if (_orchRttHistory.length > 100) _orchRttHistory.shift();
-    // Update orch RTT KPI
-    document.getElementById('kpi-orchRtt').textContent = match[1] + ' ms';
-    updateOrchRttChart();
+  try {
+    // Get RTT from state machine (which polls the orchestrator)
+    const stateRes = await api.getState();
+    const detail = stateRes.detail || '';
+    const match = detail.match(/RTT (\d+) ms/);
+    
+    if (match) {
+      const rtt = parseInt(match[1], 10);
+      _orchRttHistory.push({ ts: new Date().toISOString(), rttMs: rtt });
+      if (_orchRttHistory.length > 100) _orchRttHistory.shift();
+      document.getElementById('kpi-orchRtt').textContent = rtt + ' ms';
+      updateOrchRttChart();
+      console.log('[dashboard] RTT from state:', rtt + ' ms');
+    } else {
+      console.log('[dashboard] RTT not yet available in state:', detail);
+    }
+  } catch (err) {
+    console.error('[dashboard] refreshOrchRtt failed:', err.message);
   }
 }
 
@@ -251,12 +283,17 @@ function initCharts() {
 }
 
 function updateCharts(series) {
-  if (!series || series.length === 0) return;
+  console.log('[dashboard] updateCharts called with series length:', series ? series.length : 0);
+  if (!series || series.length === 0) {
+    console.warn('[dashboard] No series data to update charts');
+    return;
+  }
   const labels  = series.map(b => b.key.slice(-8));
+  console.log('[dashboard] Chart labels:', labels);
 
-  // For latency: show avgMs even when no cache hits yet (all misses)
-  const hitLat  = series.map(b => b.hits > 0 ? Math.round(b.p50) : null);
-  const missLat = series.map(b => b.misses > 0 ? Math.round(b.avgMs) : null);
+  // Plot separate hit vs miss latency so mixed buckets don't average hits and misses together
+  const hitLat  = series.map(b => b.hits > 0 ? Math.round(b.hitMs ?? b.p50) : null);
+  const missLat = series.map(b => b.misses > 0 ? Math.round(b.missMs ?? b.avgMs) : null);
   const tput    = series.map(b => b.throughputMbps);
   const hitRat  = series.map(b => parseFloat((b.hitRatio * 100).toFixed(1)));
   const cacheB  = series.map(b => Math.round(b.bytes * b.hitRatio));
@@ -264,22 +301,31 @@ function updateCharts(series) {
   const origMs  = series.map(b => b.misses > 0 && b.originMs > 0 ? Math.round(b.originMs) : null);
   const rps     = series.map(b => _currentWindow === 'seconds' ? b.requests : Math.round(b.requests / 60));
 
+  console.log('[dashboard] Updating 6 charts...');
   setChart('chartLatency',     labels, [hitLat, missLat]);
   setChart('chartThroughput',  labels, [tput]);
   setChart('chartHitRatio',    labels, [hitRat]);
   setChart('chartBytes',       labels, [cacheB, origB]);
   setChart('chartOriginVsHit', labels, [origMs, hitLat]);
   setChart('chartRps',         labels, [rps]);
+  console.log('[dashboard] All charts updated');
 }
 
 function setChart(id, labels, dataSets) {
   const ch = charts[id];
-  if (!ch) return;
+  if (!ch) {
+    console.warn('[dashboard] Chart not found:', id);
+    return;
+  }
   ch.data.labels = labels;
   dataSets.forEach((ds, i) => {
-    if (ch.data.datasets[i]) ch.data.datasets[i].data = ds;
+    if (ch.data.datasets[i]) {
+      ch.data.datasets[i].data = ds;
+      console.log(`[dashboard] Set ${id} dataset[${i}]:`, ds.length, 'points');
+    }
   });
   ch.update('none');
+  console.log('[dashboard] Chart updated:', id);
 }
 
 function updateOrchRttChart() {

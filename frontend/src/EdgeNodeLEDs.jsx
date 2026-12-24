@@ -58,7 +58,7 @@ export default function EdgeNodeLEDs({ activeNodeId }) {
               {getStatusBadge(node, isActive && (node.id === 'origin' || node.status === 'UP'))}
               <div className="flex flex-col">
                 <span className={`text-[9px] font-bold uppercase tracking-wider ${isActive ? 'text-zinc-200' : 'text-zinc-500'}`}>
-                  {node.id}
+                  {node.label || node.id}
                 </span>
                 <span className="text-[8px] text-zinc-600 font-mono">
                   {node.isMaster ? 'ORIGIN SERVER' : (node.status === 'UP' ? `LATENCY: ${node.delay_ms}ms` : node.status)}
